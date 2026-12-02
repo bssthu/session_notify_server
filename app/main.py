@@ -134,6 +134,17 @@ def _resolve_hook_body(payload: HookPayload) -> tuple[str, bool]:
 def _hook_metadata(payload: HookPayload, body_generated: bool) -> dict[str, object]:
     extra = payload.model_extra or {}
     raw = payload.metadata.get("raw") if isinstance(payload.metadata.get("raw"), dict) else {}
+    tool_call = (
+        extra.get("toolCall")
+        if isinstance(extra.get("toolCall"), dict)
+        else extra.get("tool_call")
+        if isinstance(extra.get("tool_call"), dict)
+        else raw.get("toolCall")
+        if isinstance(raw.get("toolCall"), dict)
+        else raw.get("tool_call")
+        if isinstance(raw.get("tool_call"), dict)
+        else {}
+    )
     turn_id = (
         payload.turn_id
         or extra.get("turnId")
@@ -153,7 +164,9 @@ def _hook_metadata(payload: HookPayload, body_generated: bool) -> dict[str, obje
         or raw.get("generationId")
         or raw.get("prompt_id")
         or raw.get("promptId")
+        or tool_call.get("id")
     )
+    tool_name = payload.tool_name or tool_call.get("name")
     metadata: dict[str, object] = {
         "hook_event_type": payload.event_type,
         "hook_event_name": payload.hook_event_name,
@@ -161,7 +174,7 @@ def _hook_metadata(payload: HookPayload, body_generated: bool) -> dict[str, obje
         "notification_type": payload.notification_type,
         "cwd": payload.cwd,
         "transcript_path": payload.transcript_path,
-        "tool_name": payload.tool_name,
+        "tool_name": tool_name,
         "permission_mode": payload.permission_mode,
         **extra,
         **payload.metadata,
@@ -282,7 +295,7 @@ def _should_suppress_hook_notification(
     """
     source_lower = (source or "").lower()
     is_hook_source = (
-        source_lower in ("claude", "codex", "cursor", "devin", "dsh")
+        source_lower in ("claude", "codex", "cursor", "devin", "dsh", "antigravity")
         or bool(payload.hook_event_name)
         or bool(payload.event_type)
         or bool(payload.hook_status)

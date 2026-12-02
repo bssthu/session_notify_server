@@ -171,7 +171,7 @@ def _notification_visible_for_history(
         metadata.get("raw_event_type") or metadata.get("rawEventType") or ""
     ).lower()
     is_hook = (
-        source_lower in ("claude", "codex", "cursor", "devin", "dsh")
+        source_lower in ("claude", "codex", "cursor", "devin", "dsh", "antigravity")
         or bool(event_name)
         or bool(notification_type)
         or bool(hook_status)
@@ -276,6 +276,18 @@ def _history_contains_pattern(value: str | None) -> str | None:
 def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) -> str:
     meta = metadata if isinstance(metadata, dict) else {}
     raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+    tool_call = (
+        raw.get("toolCall")
+        if isinstance(raw.get("toolCall"), dict)
+        else raw.get("tool_call")
+        if isinstance(raw.get("tool_call"), dict)
+        else meta.get("toolCall")
+        if isinstance(meta.get("toolCall"), dict)
+        else meta.get("tool_call")
+        if isinstance(meta.get("tool_call"), dict)
+        else {}
+    )
+    tool_call_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
 
     def norm(value: Any) -> str:
         return str(value or "").strip().lower()
@@ -284,12 +296,16 @@ def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) 
     tool_name = (
         norm(meta.get("tool_name")) or norm(meta.get("toolName"))
         or norm(raw.get("tool_name")) or norm(raw.get("toolName"))
+        or norm(tool_call.get("name"))
     )
     # rawToolCommand 顺序:raw.command → raw.tool_input.command → metadata 兜底。
     command = (
         norm(raw.get("command"))
         or norm((raw.get("tool_input") or {}).get("command"))
         or norm((raw.get("toolInput") or {}).get("command"))
+        or norm(tool_call_args.get("CommandLine"))
+        or norm(tool_call_args.get("commandLine"))
+        or norm(tool_call_args.get("command"))
         or norm(meta.get("command"))
         or norm((meta.get("tool_input") or {}).get("command"))
         or norm((meta.get("toolInput") or {}).get("command"))
@@ -306,6 +322,17 @@ def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) 
 def _hook_turn_id(metadata: Any) -> str:
     meta = metadata if isinstance(metadata, dict) else {}
     raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+    tool_call = (
+        raw.get("toolCall")
+        if isinstance(raw.get("toolCall"), dict)
+        else raw.get("tool_call")
+        if isinstance(raw.get("tool_call"), dict)
+        else meta.get("toolCall")
+        if isinstance(meta.get("toolCall"), dict)
+        else meta.get("tool_call")
+        if isinstance(meta.get("tool_call"), dict)
+        else {}
+    )
     value = (
         meta.get("turn_id")
         or meta.get("turnId")
@@ -319,6 +346,7 @@ def _hook_turn_id(metadata: Any) -> str:
         or raw.get("generationId")
         or raw.get("prompt_id")
         or raw.get("promptId")
+        or tool_call.get("id")
     )
     # turn_id 是不透明标识符，只去除边缘空白，不做大小写归一化。
     return str(value or "").strip()
