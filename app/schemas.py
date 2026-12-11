@@ -58,6 +58,7 @@ class EventType(StrEnum):
     # 配对码被消费(扫码绑定成功):瞬态控制事件,只推给签发方设备,不落 events 表。
     pair_consumed = "pair.consumed"
     device_presence_changed = "device.presence_changed"
+    device_pause_changed = "device.pause_changed"
 
 
 class DeviceBindRequest(BaseModel):
@@ -82,6 +83,9 @@ class DevicePublic(BaseModel):
     hook_notifications_enabled: bool = True
     silent_notifications: bool = False
     notification_pause_until: datetime | None = None
+    manual_pause_until: datetime | None = None
+    pause_revision: int = 0
+    reported_pause_revision: int | None = None
     session_state: DeviceSessionState = DeviceSessionState.unknown
     session_state_updated_at: datetime | None = None
 
@@ -105,11 +109,17 @@ class RefreshExpiryPolicy(BaseModel):
 
 
 class DeviceUpdateRequest(RefreshExpiryPolicy):
+    manual_pause_until: AwareDatetime | None = None
     name: str | None = Field(default=None, min_length=1, max_length=80)
     notifications_enabled: bool | None = None
     hook_notifications_enabled: bool | None = None
     silent_notifications: bool | None = None
     role: DeviceRole | None = None
+
+
+class ManualPauseReport(BaseModel):
+    revision: int = Field(ge=0)
+    until: AwareDatetime | None
 
 
 class DevicePresenceUpdateRequest(BaseModel):

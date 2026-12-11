@@ -162,9 +162,25 @@ paths:
                 $ref: "#/components/schemas/DevicePresenceSummary"
         "422":
           description: 仅已绑定的 Windows 设备可上报桌面会话状态。
+  /api/v1/devices/me/manual-pause:
+    post:
+      summary: 目标设备上报当前临时暂停时间并确认已应用的版本。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, until]
+              properties:
+                revision: {type: integer, minimum: 0}
+                until: {type: [string, "null"], format: date-time}
+      responses:
+        "204":
+          description: 接收上报。旧版本上报会被忽略，设备在下次同步时读取最新设置。
   /api/v1/devices/{device_id}:
     patch:
-      description: 管理员可修改任意设备及其角色。普通设备与游客只能修改本机名称和通知接收设置，不能修改自身角色。角色变更以 WebSocket 1012 断开目标连接，促使客户端重连并刷新活动通知快照。不能降级最后一台有效管理员。
+      description: 管理员可修改任意设备及其角色。普通设备与游客可修改本机名称和通知设置。角色变更以 WebSocket 1012 断开目标连接，促使客户端重连并刷新活动通知快照。不能降级最后一台有效管理员。
       parameters:
         - name: device_id
           in: path
@@ -599,6 +615,10 @@ components:
         required: [refresh_ttl_days, refresh_expires_at]
       additionalProperties: false
       properties:
+        manual_pause_until:
+          type: [string, "null"]
+          format: date-time
+          description: 带时区的未来截止时间。null 取消临时暂停，省略保留现值。目标设备须已上报支持的版本。
         refresh_ttl_days:
           type: [integer, "null"]
           minimum: 1
@@ -825,6 +845,16 @@ components:
         silent_notifications:
           type: boolean
           default: false
+        manual_pause_until:
+          type: [string, "null"]
+          format: date-time
+          description: 临时暂停截止时间，与 Windows 上报的综合免打扰状态独立。
+        pause_revision:
+          type: integer
+          minimum: 0
+        reported_pause_revision:
+          type: [integer, "null"]
+          description: 目标设备已应用的版本。null 表示尚未上报支持，落后于 pause_revision 表示待同步。
         notification_pause_until:
           type: [string, "null"]
           format: date-time

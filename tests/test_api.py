@@ -980,6 +980,39 @@ def test_android_device_bind_can_sync_and_refresh(tmp_path):
     assert refreshed_list.status_code == 200, refreshed_list.text
 
 
+def test_managed_manual_pause_is_targeted_and_old_reports_cannot_undo_edits(tmp_path):
+    client = TestClient(create_app(tmp_path / "server.db"))
+    admin = bind_tokens(client)
+    phone = bind_tokens(client, "Phone", "android")
+    admin_auth, phone_auth = auth(admin["access_token"]), auth(phone["access_token"])
+    phone_id = phone["device"]["id"]
+    path = f"/api/v1/devices/{phone_id}"
+    report = "/api/v1/devices/me/manual-pause"
+    until = (utc_now() + timedelta(hours=1)).isoformat()
+    assert client.patch(path, headers=admin_auth, json={"manual_pause_until": until}).status_code == 422
+    assert client.post(report, headers=phone_auth, json={"revision": 0, "until": None}).status_code == 204
+    assert client.patch(path, headers=admin_auth, json={"role": "guest"}).status_code == 200
+    assert client.patch(f"/api/v1/devices/{admin['device']['id']}", headers=phone_auth,
+                        json={"manual_pause_until": None}).status_code == 403
+    assert client.patch(path, headers=admin_auth, json={"manual_pause_until": "2099-01-01T10:00"}).status_code == 422
+    assert client.patch(path, headers=admin_auth, json={"manual_pause_until": "2000-01-01T00:00Z"}).status_code == 422
+    with client.websocket_connect(f"/api/v1/ws?token={phone['access_token']}") as ws:
+        paused = client.patch(path, headers=admin_auth, json={"manual_pause_until": until}).json()
+        assert paused["pause_revision"] == 1 and paused["reported_pause_revision"] == 0
+        assert ws.receive_json()["event_type"] == "device.pause_changed"
+    assert client.post(report, headers=phone_auth, json={"revision": 1, "until": until}).status_code == 204
+    paused = client.patch(path, headers=admin_auth, json={"name": "Test phone"}).json()
+    assert paused["reported_pause_revision"] == 1 and datetime.fromisoformat(paused["manual_pause_until"]) == datetime.fromisoformat(until)
+    resumed = client.patch(path, headers=phone_auth, json={"manual_pause_until": None}).json()
+    assert resumed["pause_revision"] == 2 and resumed["manual_pause_until"] is None
+    assert client.post(report, headers=phone_auth, json={"revision": 1, "until": until}).status_code == 204
+    [pending] = client.get("/api/v1/devices", headers=phone_auth).json()
+    assert pending["manual_pause_until"] is None and pending["reported_pause_revision"] == 1
+    assert client.post(report, headers=phone_auth, json={"revision": 2, "until": None}).status_code == 204
+    [done] = client.get("/api/v1/devices", headers=phone_auth).json()
+    assert done["pause_revision"] == done["reported_pause_revision"] == 2
+
+
 def test_device_management_updates_notification_delivery_and_revokes(tmp_path):
     client = TestClient(create_app(tmp_path / "server.db"))
     desktop = bind_tokens(client, name="Desktop", platform="windows")

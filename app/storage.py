@@ -530,6 +530,9 @@ class Storage:
                     hook_notifications_enabled INTEGER NOT NULL DEFAULT 1,
                     silent_notifications INTEGER NOT NULL DEFAULT 0,
                     notification_pause_until TEXT,
+                    manual_pause_until TEXT,
+                    pause_revision INTEGER NOT NULL DEFAULT 0,
+                    reported_pause_revision INTEGER,
                     session_state TEXT NOT NULL DEFAULT 'unknown',
                     session_state_updated_at TEXT,
                     suppress_codex_permission_requests INTEGER NOT NULL DEFAULT 0,
@@ -666,6 +669,9 @@ class Storage:
             "hook_notifications_enabled": "INTEGER NOT NULL DEFAULT 1",
             "silent_notifications": "INTEGER NOT NULL DEFAULT 0",
             "notification_pause_until": "TEXT",
+            "manual_pause_until": "TEXT",
+            "pause_revision": "INTEGER NOT NULL DEFAULT 0",
+            "reported_pause_revision": "INTEGER",
             "session_state": "TEXT NOT NULL DEFAULT 'unknown'",
             "session_state_updated_at": "TEXT",
             "suppress_codex_permission_requests": "INTEGER NOT NULL DEFAULT 0",
@@ -847,7 +853,8 @@ class Storage:
                 SET name = ?, platform = ?, refresh_token_hash = ?, access_token_hash = ?,
                     access_expires_at = ?, last_seen_at = ?,
                     session_state = 'unknown', session_state_updated_at = NULL,
-                    notification_pause_until = NULL, suppress_codex_permission_requests = 0
+                    notification_pause_until = NULL, suppress_codex_permission_requests = 0,
+                    manual_pause_until = NULL, pause_revision = 0, reported_pause_revision = NULL
                 WHERE id = ?
                 """,
                 (name, platform.value, sha256_text(new_refresh), sha256_text(new_access),
@@ -884,7 +891,7 @@ class Storage:
         self, device_id: str, *, name: str | None = None,
         notifications_enabled: bool | None = None, role: DeviceRole | None = None,
         hook_notifications_enabled: bool | None = None, silent_notifications: bool | None = None,
-        actor_id: str | None = None, refresh_ttl_days=_UNSET, refresh_expires_at=_UNSET,
+        actor_id: str | None = None, refresh_ttl_days=_UNSET, refresh_expires_at=_UNSET, manual_pause_until=_UNSET,
     ) -> DevicePublic:
         changing_expiry = refresh_ttl_days is not _UNSET or refresh_expires_at is not _UNSET
         with self._lock, self._conn:
@@ -898,6 +905,13 @@ class Storage:
             if row is None:
                 raise KeyError(device_id)
             assignments, values = [], []
+            if manual_pause_until is not _UNSET:
+                if row["reported_pause_revision"] is None:
+                    raise ValueError("目标设备尚未同步临时暂停设置，请更新并连接目标客户端。")
+                if manual_pause_until is not None and manual_pause_until <= now:
+                    raise ValueError("暂停截止时间必须晚于当前时间。")
+                assignments.extend(["manual_pause_until = ?", "pause_revision = pause_revision + 1"])
+                values.append(_dt(manual_pause_until) if manual_pause_until else None)
             if name is not None:
                 cleaned = name.strip()
                 if not cleaned:
@@ -940,6 +954,17 @@ class Storage:
             if changing_expiry:
                 _LOG.info("Device %s refresh expiry changed by administrator %s", device_id, actor_id or "local")
             return self._device_from_row(updated)
+
+    def report_manual_pause(self, device_id: str, revision: int, until: datetime | None) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._authorize_device_change_locked(device_id, device_id)
+            # A report sent before a newer edit cannot acknowledge or overwrite it.
+            self._conn.execute(
+                "UPDATE devices SET reported_pause_revision = ?, manual_pause_until = ? "
+                "WHERE id = ? AND pause_revision = ?",
+                (revision, _dt(until) if until and until > utc_now() else None, device_id, revision),
+            )
 
     def revoke_device(self, device_id: str, *, actor_id: str | None = None) -> DevicePublic:
         with self._lock, self._conn:
@@ -1062,7 +1087,8 @@ class Storage:
                 """
                 SELECT id, name, platform, role, created_at, last_seen_at, revoked_at, notifications_enabled,
                        hook_notifications_enabled, silent_notifications,
-                       notification_pause_until, session_state, session_state_updated_at, access_expires_at, refresh_expires_at
+                       notification_pause_until, manual_pause_until, pause_revision, reported_pause_revision,
+                       session_state, session_state_updated_at, access_expires_at, refresh_expires_at
                 FROM devices
                 WHERE id = ?
                 """,
@@ -1301,6 +1327,8 @@ class Storage:
                 "SELECT notifications_enabled, role FROM devices WHERE id = ? AND revoked_at IS NULL", (device_id,),
             ).fetchone()
             if row and row["role"] == DeviceRole.guest.value:
+                if event.event_type == EventType.device_pause_changed:
+                    return event.device_id == device_id
                 if event.event_type == EventType.device_presence_changed:
                     # Presence broadcasts contain account-wide aggregate state.
                     return False
@@ -2635,6 +2663,9 @@ class Storage:
             hook_notifications_enabled=bool(row["hook_notifications_enabled"]),
             silent_notifications=bool(row["silent_notifications"]),
             notification_pause_until=_parse_dt(row["notification_pause_until"]),
+            manual_pause_until=_parse_dt(row["manual_pause_until"]),
+            pause_revision=row["pause_revision"],
+            reported_pause_revision=row["reported_pause_revision"],
             session_state=DeviceSessionState(row["session_state"] or DeviceSessionState.unknown.value),
             session_state_updated_at=_parse_dt(row["session_state_updated_at"]),
         )

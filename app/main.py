@@ -37,6 +37,7 @@ from .schemas import (
     EventType,
     EventsResponse,
     HookPayload,
+    ManualPauseReport,
     NotificationCreate,
     NotificationLevel,
     NotificationPage,
@@ -546,6 +547,10 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             await publish(event, lambda _event, device_id: storage.is_android_device(device_id))
         return storage.device_presence_summary(DEVICE_PRESENCE_TTL, viewer_device_id=device.id)
 
+    @app.post("/api/v1/devices/me/manual-pause", status_code=204)
+    def report_manual_pause(request: ManualPauseReport, device: DevicePublic = Depends(current_device)):
+        storage.report_manual_pause(device.id, request.revision, request.until)
+
     @app.patch("/api/v1/devices/{device_id}", response_model=DevicePublic)
     async def update_device(
         device_id: str,
@@ -561,10 +566,14 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 silent_notifications=request.silent_notifications,
                 role=request.role,
                 actor_id=device.id,
-                **request.model_dump(include={"refresh_ttl_days", "refresh_expires_at"}, exclude_unset=True),
+                **request.model_dump(include={"refresh_ttl_days", "refresh_expires_at", "manual_pause_until"}, exclude_unset=True),
             )
             if request.role is not None or {"refresh_ttl_days", "refresh_expires_at"} & request.model_fields_set:
                 await hub.reconnect_device(device_id, reason="Device authorization changed")
+            if "manual_pause_until" in request.model_fields_set:
+                event = SyncEvent(event_id=new_id(), event_type=EventType.device_pause_changed,
+                                  created_at=utc_now(), device_id=device_id)
+                await publish(event, lambda _event, recipient: recipient == device_id)
             return updated
         except AuthenticationError:
             raise

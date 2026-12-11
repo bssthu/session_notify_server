@@ -19,7 +19,8 @@
         "notification.acknowledged",
         "notification.expired",
         "pair.consumed",
-        "device.presence_changed"
+        "device.presence_changed",
+        "device.pause_changed"
       ]
     },
     "created_at": {
@@ -132,6 +133,10 @@
   },
   "additionalProperties": false,
   "allOf": [
+    {
+      "if": { "properties": { "event_type": { "const": "device.pause_changed" } } },
+      "then": { "required": ["device_id"] }
+    },
     {
       "if": {
         "properties": { "event_type": { "const": "notification.created" } }
