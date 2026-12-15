@@ -55,6 +55,7 @@ class EventType(StrEnum):
     notification_created = "notification.created"
     notification_acknowledged = "notification.acknowledged"
     notification_expired = "notification.expired"
+    notification_deleted = "notification.deleted"
     # 配对码被消费(扫码绑定成功):瞬态控制事件,只推给签发方设备,不落 events 表。
     pair_consumed = "pair.consumed"
     device_presence_changed = "device.presence_changed"
@@ -264,6 +265,7 @@ class NotificationHistoryFilterOptions(BaseModel):
 
 
 class NotificationPage(BaseModel):
+    can_delete: bool = False
     items: list[NotificationPublic]
     next_cursor: str | None = None
     has_more: bool = False

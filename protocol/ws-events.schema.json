@@ -18,6 +18,7 @@
         "notification.created",
         "notification.acknowledged",
         "notification.expired",
+        "notification.deleted",
         "pair.consumed",
         "device.presence_changed",
         "device.pause_changed"
@@ -133,6 +134,13 @@
   },
   "additionalProperties": false,
   "allOf": [
+    {
+      "if": { "properties": { "event_type": { "const": "notification.deleted" } } },
+      "then": {
+        "required": ["notification_id"],
+        "properties": { "notification_id": { "type": "string" }, "notification": { "type": "null" } }
+      }
+    },
     {
       "if": { "properties": { "event_type": { "const": "device.pause_changed" } } },
       "then": { "required": ["device_id"] }

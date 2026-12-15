@@ -166,7 +166,7 @@ uv run pytest
 - 设备绑定和 Bearer 令牌认证。
 - 使用刷新令牌换发访问令牌；普通刷新不轮换刷新令牌，通过 `/api/v1/devices/bind` 重新绑定时才同时换发两种令牌。
 - 通知创建、拉取、确认和过期；历史查询支持可见性/状态过滤、总数统计与游标分页，查询范围在服务端硬限制为最近 30 天。
-- WebSocket 推送 `notification.created`、`notification.acknowledged`、`notification.expired`、`device.presence_changed`，配对成功通过 `pair.consumed` 仅通知签发设备；支持查询参数 `token` 或 `Authorization` 请求头，后者优先。
+- WebSocket 推送 `notification.created`、`notification.acknowledged`、`notification.expired`、`notification.deleted`、`device.presence_changed`，配对成功通过 `pair.consumed` 仅通知签发设备；支持查询参数 `token` 或 `Authorization` 请求头，后者优先。
 - 汇总 Windows 锁屏与通知暂停状态；Android 可按“未锁屏且未暂停”的电脑可用性决定是否展示提醒。
 - 幂等确认：任一设备确认后，通知状态以服务端为准。
 - Codex / Claude Code / Cursor / Devin / Antigravity / DeepSeek Harness Hook 载荷到统一通知的基础映射，包括 Devin 手动 `/compact` 完成事件与 Antigravity `toolCall.id` 关联解析。
@@ -179,6 +179,8 @@ uv run pytest
 - [OpenAPI 快照](protocol/openapi.yaml)和 [WebSocket 事件结构](protocol/ws-events.schema.json)供客户端对齐协议；运行时接口由 `app/main.py` 和 `app/schemas.py` 实现。
 
 ## 查询与协议维护
+
+管理员可通过 `DELETE /api/v1/notifications/{notification_id}` 删除通知。服务端保留原始记录和去重键，写入 `deleted_at` 后从活动列表、历史、筛选建议及事件回放中排除该消息。首次删除会向有权查看该通知的客户端发送 `notification.deleted`，事件仅引用通知 ID。重复删除返回 204，不重复推送。普通设备和游客即使是发送方也不能删除服务端通知。
 
 历史接口 `/api/v1/notifications/recent` 默认查询 1 天、每页 50 条，最多每页 100 条，时间范围上限为最近 30 天。支持重复 `status` / `level` 参数，以及机器、来源、标签和关键词过滤。游客范围和正文隐私在分页、计数及筛选建议前应用。30 天是查询窗口，不表示数据库定期删除全部旧数据。
 

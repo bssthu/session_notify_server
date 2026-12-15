@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 
 from fastapi.responses import JSONResponse
 
@@ -791,7 +791,23 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             total_count=total_count,
             total_pages=math.ceil(total_count / limit),
             filter_options=filter_options,
+            can_delete=device.role == DeviceRole.admin,
         )
+
+    @app.delete("/api/v1/notifications/{notification_id}", status_code=status.HTTP_204_NO_CONTENT)
+    async def delete_notification(
+        notification_id: str,
+        device: DevicePublic = Depends(current_device),
+    ) -> Response:
+        try:
+            event = storage.delete_notification(notification_id, device.id)
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Notification not found") from None
+        if event is not None:
+            await publish(event)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.post("/api/v1/notifications/{notification_id}/ack", response_model=AckResponse)
     async def acknowledge_notification(

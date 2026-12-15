@@ -561,6 +561,7 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS notifications (
                     id TEXT PRIMARY KEY,
                     dedupe_key TEXT,
+                    deleted_at TEXT,
                     source TEXT NOT NULL,
                     session_id TEXT NOT NULL,
                     origin_device_id TEXT,
@@ -646,7 +647,7 @@ class Storage:
             self._conn.execute("BEGIN IMMEDIATE")
             self._ensure_device_role_columns()
             self._ensure_device_columns()
-            self._ensure_notification_origin_columns()
+            self._ensure_notification_columns()
             self._ensure_notification_dedupe_column()
             self._ensure_pair_expiry_columns()
             self._ensure_admin_invariant_locked(utc_now())
@@ -682,12 +683,13 @@ class Storage:
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE devices ADD COLUMN {name} {definition}")
 
-    def _ensure_notification_origin_columns(self) -> None:
+    def _ensure_notification_columns(self) -> None:
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(notifications)").fetchall()}
         additions = {
             "origin_device_id": "TEXT",
             "origin_device_name": "TEXT",
             "origin_device_platform": "TEXT",
+            "deleted_at": "TEXT",
         }
         for name, definition in additions.items():
             if name not in columns:
@@ -1326,6 +1328,12 @@ class Storage:
             row = self._conn.execute(
                 "SELECT notifications_enabled, role FROM devices WHERE id = ? AND revoked_at IS NULL", (device_id,),
             ).fetchone()
+            if event.notification and self._conn.execute(
+                "SELECT 1 FROM notifications WHERE id = ? AND deleted_at IS NOT NULL",
+                (event.notification.id,),
+            ).fetchone():
+                # A concurrent delete may win while a broadcast awaits another socket.
+                return False
             if row and row["role"] == DeviceRole.guest.value:
                 if event.event_type == EventType.device_pause_changed:
                     return event.device_id == device_id
@@ -1361,13 +1369,23 @@ class Storage:
             (viewer_device_id,),
         )
 
-    def _event_scope_sql(self, device: DevicePublic | None) -> tuple[str, tuple]:
-        return self._viewer_scope_sql(
-            device.id if device else None,
-            "(SELECT n.origin_device_id FROM notifications AS n WHERE n.id = "
+    def _event_scope_sql(self, device: DevicePublic | None, *, cursor: bool = False) -> tuple[str, tuple]:
+        notification_id = (
             "COALESCE(json_extract(events.payload, '$.notification.id'), "
-            "json_extract(events.payload, '$.notification_id')))",
+            "json_extract(events.payload, '$.notification_id'))"
         )
+        scope, values = self._viewer_scope_sql(
+            device.id if device else None,
+            f"(SELECT n.origin_device_id FROM notifications AS n WHERE n.id = {notification_id})",
+        )
+        # A previously delivered event remains a valid cursor. Never replay its
+        # embedded notification or ack reason once the notification is deleted.
+        if not cursor:
+            scope += (
+                " AND (events.type = 'notification.deleted' OR NOT EXISTS "
+                f"(SELECT 1 FROM notifications n WHERE n.id = {notification_id} AND n.deleted_at IS NOT NULL))"
+            )
+        return scope, values
 
     def access_token_error(self, token_hash: str) -> str | None:
         """Current authorization for long-lived transports; never renew last_seen_at."""
@@ -1464,6 +1482,9 @@ class Storage:
             if correlate_claude_approval:
                 correlated = self._find_correlated_claude_approval(notification)
                 if correlated is not None:
+                    # The other transport can arrive just after an admin deletes the prompt.
+                    if correlated["deleted_at"] is not None:
+                        return None, None
                     return self._merge_correlated_claude_approval(correlated, notification, silent=silent)
             if dedupe_key:
                 # Delivery IDs and session/turn IDs are client supplied. Namespace
@@ -1473,16 +1494,14 @@ class Storage:
                     (dedupe_key, notification.origin_device_id),
                 ).fetchone()
                 if legacy is not None:
-                    merged = self._merge_duplicate_notification(legacy, notification)
-                    return self._silently_acknowledge_locked(merged) if silent else (merged, None)
+                    return self._merge_duplicate_notification(legacy, notification, silent=silent)
                 dedupe_key = json.dumps(["origin", notification.origin_device_id, dedupe_key])
                 existing = self._conn.execute(
                     "SELECT * FROM notifications WHERE dedupe_key = ?",
                     (dedupe_key,),
                 ).fetchone()
                 if existing is not None:
-                    merged = self._merge_duplicate_notification(existing, notification)
-                    return self._silently_acknowledge_locked(merged) if silent else (merged, None)
+                    return self._merge_duplicate_notification(existing, notification, silent=silent)
             try:
                 self._insert_notification(notification, dedupe_key=dedupe_key)
             except sqlite3.IntegrityError:
@@ -1496,8 +1515,7 @@ class Storage:
                 ).fetchone()
                 if existing is None:
                     raise
-                merged = self._merge_duplicate_notification(existing, notification)
-                return self._silently_acknowledge_locked(merged) if silent else (merged, None)
+                return self._merge_duplicate_notification(existing, notification, silent=silent)
             if silent:
                 return self._silently_acknowledge_locked(notification)
             event = self._append_event(
@@ -1637,8 +1655,11 @@ class Storage:
         self,
         existing_row: sqlite3.Row,
         incoming: NotificationPublic,
-    ) -> NotificationPublic:
-        """Persist diagnostic evidence from both transports without creating a second alert."""
+        *, silent: bool,
+    ) -> tuple[NotificationPublic | None, SyncEvent | None]:
+        """Keep the dedupe key reserved even after deletion. Never return the old body."""
+        if existing_row["deleted_at"] is not None:
+            return None, None
         existing = self._notification_from_row(existing_row)
         merged = dict(existing.metadata)
         incoming_meta = incoming.metadata if isinstance(incoming.metadata, dict) else {}
@@ -1667,7 +1688,7 @@ class Storage:
                 (json.dumps(merged, ensure_ascii=False, sort_keys=True), _dt(now), existing.id),
             )
             existing = existing.model_copy(update={"metadata": merged, "updated_at": now})
-        return existing
+        return self._silently_acknowledge_locked(existing) if silent else (existing, None)
 
     def list_notifications(
         self,
@@ -1679,7 +1700,7 @@ class Storage:
         query = "SELECT * FROM notifications"
         scope, scope_values = self._viewer_scope_sql(viewer_device_id, "origin_device_id")
         values: list[Any] = list(scope_values)
-        conditions: list[str] = [scope]
+        conditions: list[str] = [scope, "deleted_at IS NULL"]
         if statuses:
             status_values = [status.value for status in statuses]
             conditions.append(f"status IN ({','.join('?' for _ in status_values)})")
@@ -1713,7 +1734,7 @@ class Storage:
     ) -> tuple[list[NotificationPublic], bool, int, NotificationHistoryFilterOptions]:
         """Return one newest-first history page using a stable (created_at, id) cursor."""
         self.expire_due_notifications()
-        conditions = ["created_at >= ?"]
+        conditions = ["created_at >= ?", "deleted_at IS NULL"]
         values: list[Any] = [_dt(created_since)]
         scope, scope_values = self._viewer_scope_sql(viewer_device_id, "origin_device_id")
         conditions.append(scope)
@@ -1898,6 +1919,31 @@ class Storage:
             ),
         )
 
+    def delete_notification(self, notification_id: str, actor_id: str) -> SyncEvent | None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            now = utc_now()
+            actor = self._conn.execute("SELECT * FROM devices WHERE id = ?", (actor_id,)).fetchone()
+            error = self._credential_error(actor, now, access=True)
+            if error:
+                raise AuthenticationError(error)
+            if actor["role"] != DeviceRole.admin.value:
+                raise PermissionError("Only administrators may delete notifications")
+            row = self._conn.execute(
+                "SELECT deleted_at FROM notifications WHERE id = ?", (notification_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(notification_id)
+            if row["deleted_at"] is not None:
+                return None
+            self._conn.execute(
+                "UPDATE notifications SET deleted_at = ? WHERE id = ?", (_dt(now), notification_id),
+            )
+            return self._append_event(SyncEvent(
+                event_id=new_id(), event_type=EventType.notification_deleted,
+                created_at=now, notification_id=notification_id,
+            ))
+
     def acknowledge(
         self,
         notification_id: str,
@@ -1909,7 +1955,7 @@ class Storage:
             self._conn.execute("BEGIN IMMEDIATE")
             scope, scope_values = self._viewer_scope_sql(device_id, "origin_device_id")
             row = self._conn.execute(
-                f"SELECT * FROM notifications WHERE id = ? AND {scope}",
+                f"SELECT * FROM notifications WHERE deleted_at IS NULL AND id = ? AND {scope}",
                 (notification_id, *scope_values),
             ).fetchone()
             if row is None:
@@ -1972,7 +2018,7 @@ class Storage:
             rows = self._conn.execute(
                 """
                 SELECT * FROM notifications
-                WHERE status = ? AND source = ? AND session_id = ? AND id <> ?
+                WHERE deleted_at IS NULL AND status = ? AND source = ? AND session_id = ? AND id <> ?
                 """,
                 (
                     NotificationStatus.active.value,
@@ -2054,7 +2100,7 @@ class Storage:
         with self._lock, self._conn:
             scope, scope_values = self._viewer_scope_sql(device_id, "origin_device_id")
             rows = self._conn.execute(
-                f"SELECT * FROM notifications WHERE status = ? AND {scope} ORDER BY created_at DESC",
+                f"SELECT * FROM notifications WHERE deleted_at IS NULL AND status = ? AND {scope} ORDER BY created_at DESC",
                 (NotificationStatus.active.value, *scope_values),
             ).fetchall()
             candidates: list[tuple[NotificationPublic, str]] = []
@@ -2201,7 +2247,7 @@ class Storage:
             questions = self._conn.execute(
                 """SELECT n.*, COUNT(*) = COUNT(q.answered_delivery_id) AS fully_answered
                 FROM codex_async_questions q JOIN notifications n ON n.id = q.notification_id
-                WHERE q.device_id = ? AND q.session_id = ? GROUP BY n.id""", (device_id, session_id),
+                WHERE n.deleted_at IS NULL AND q.device_id = ? AND q.session_id = ? GROUP BY n.id""", (device_id, session_id),
             ).fetchall()
             now = utc_now()
             for row in questions:
@@ -2284,7 +2330,7 @@ class Storage:
             rows = self._conn.execute(
                 f"""
                 SELECT * FROM notifications
-                WHERE status = ? AND source = ? AND {scope}
+                WHERE deleted_at IS NULL AND status = ? AND source = ? AND {scope}
                 """,
                 (NotificationStatus.active.value, source, *scope_values),
             ).fetchall()
@@ -2336,11 +2382,12 @@ class Storage:
     def events_after(self, since_event_id: str | None, device: DevicePublic | None = None) -> list[SyncEvent]:
         values: tuple[Any, ...]
         scope, scope_values = self._event_scope_sql(device)
+        cursor_scope, _ = self._event_scope_sql(device, cursor=True)
         where = ""
         if since_event_id:
             with self._lock:
                 row = self._conn.execute(
-                    f"SELECT seq FROM events WHERE id = ? AND {scope}",
+                    f"SELECT seq FROM events WHERE id = ? AND {cursor_scope}",
                     (since_event_id, *scope_values),
                 ).fetchone()
             if row is None:
@@ -2376,6 +2423,7 @@ class Storage:
         """
         bounded_limit = max(1, int(limit))
         scope, scope_values = self._event_scope_sql(device)
+        cursor_scope, _ = self._event_scope_sql(device, cursor=True)
         with self._lock:
             latest = self._conn.execute(
                 f"SELECT id FROM events WHERE {scope} ORDER BY seq DESC LIMIT 1", scope_values,
@@ -2386,7 +2434,7 @@ class Storage:
                 return [], latest_event_id, None, False
 
             cursor = self._conn.execute(
-                f"SELECT seq FROM events WHERE id = ? AND {scope}",
+                f"SELECT seq FROM events WHERE id = ? AND {cursor_scope}",
                 (since_event_id, *scope_values),
             ).fetchone()
             if cursor is None:
@@ -2412,7 +2460,7 @@ class Storage:
             rows = self._conn.execute(
                 """
                 SELECT * FROM notifications
-                WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?
+                WHERE deleted_at IS NULL AND status = ? AND expires_at IS NOT NULL AND expires_at <= ?
                 """,
                 (NotificationStatus.active.value, _dt(now)),
             ).fetchall()
@@ -2442,7 +2490,7 @@ class Storage:
         """
         with self._lock, self._conn:
             rows = self._conn.execute(
-                "SELECT id, created_at, metadata FROM notifications WHERE expires_at IS NULL"
+                "SELECT id, created_at, metadata FROM notifications WHERE deleted_at IS NULL AND expires_at IS NULL"
             ).fetchall()
             count = 0
             for row in rows:
@@ -2475,7 +2523,7 @@ class Storage:
         events: list[SyncEvent] = []
         with self._lock, self._conn:
             rows = self._conn.execute(
-                "SELECT id, source, title, metadata FROM notifications WHERE status = ?",
+                "SELECT id, source, title, metadata FROM notifications WHERE deleted_at IS NULL AND status = ?",
                 (NotificationStatus.active.value,),
             ).fetchall()
             for row in rows:
@@ -2526,7 +2574,7 @@ class Storage:
         events: list[SyncEvent] = []
         with self._lock, self._conn:
             rows = self._conn.execute(
-                "SELECT id, source, title, metadata FROM notifications WHERE status = ?",
+                "SELECT id, source, title, metadata FROM notifications WHERE deleted_at IS NULL AND status = ?",
                 (NotificationStatus.active.value,),
             ).fetchall()
             for row in rows:

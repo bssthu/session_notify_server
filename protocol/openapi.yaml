@@ -370,6 +370,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NotificationPage"
+  /api/v1/notifications/{notification_id}:
+    delete:
+      description: 仅管理员可软删除通知。保留服务器原文，列表和事件回放不再返回内容，首次删除发布 notification.deleted。
+      parameters:
+        - name: notification_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 删除成功或此前已删除。
+        "403":
+          description: 需要管理员权限。
+        "404":
+          description: 通知不存在。
   /api/v1/notifications/{notification_id}/ack:
     post:
       description: 游客只能确认本机发布的通知；不可访问的 ID 返回 404，不修改通知。
@@ -985,6 +1001,10 @@ components:
       type: object
       required: [items, has_more, requested_days, effective_days, limit, total_count, total_pages, filter_options]
       properties:
+        can_delete:
+          type: boolean
+          default: false
+          description: 当前设备可删除服务端通知。旧服务端未提供此字段时不显示删除操作。
         items:
           type: array
           items:
