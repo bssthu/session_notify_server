@@ -2294,6 +2294,475 @@ def _assert_auto_resolved(client, token, notification_id):
     assert ack_events[0]["reason"] == "auto_resolved"
 
 
+def test_interactive_confirmation_title_and_event_rules():
+    from app.hook_policy import is_interactive_confirmation_notification as interactive
+
+    assert interactive("Claude NEEDS CONFIRMATION", {"hook_event_name": "Notification"})
+    assert interactive("Orca Needs Input", {"hookEventName": "PERMISSIONREQUEST"})
+    assert interactive("Orca Needs Approval", hook_event_name="preToolUse")
+    assert interactive("orca needs input", {"hook_event_name": 13, "hookEventName": " PreToolUse "},
+                       hook_event_name="  ")
+    assert not interactive("orca needs approval", ["PreToolUse"])
+    assert not interactive("orca needs input", {"hook_event_name": "PreToolUse"}, hook_event_name="Stop")
+    assert not interactive("orca needs approval")
+    assert not interactive(None, {"hook_event_name": "PermissionRequest"})
+    assert not interactive("ordinary update", {"hook_event_name": "PreToolUse"})
+
+
+_ORCA_QUESTION = {
+    "hook_event_name": "PreToolUse", "event_type": "input_requested",
+    "notification_title": "orca needs input", "tool_name": "orca_question",
+}
+_ORCA_APPROVAL = {
+    "hook_event_name": "PermissionRequest", "event_type": "approval_requested",
+    "notification_title": "orca needs approval", "tool_name": "orca_approval",
+}
+_ORCA_BRIDGE_QUESTION = {**_ORCA_QUESTION, "event_type": "approval_requested"}
+
+
+@pytest.fixture
+def orca_hooks(tmp_path):
+    with TestClient(create_app(tmp_path / "server.db")) as client:
+        token = bind(client)
+
+        def send(**fields):
+            payload = {"session_id": "orca-session", "cwd": "I:/Projects/x", "turn_id": "t1", **fields}
+            response = client.post("/api/v1/hooks/orca", headers=auth(token), json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        yield client, token, send
+
+
+@pytest.mark.parametrize("prompt", [_ORCA_QUESTION, _ORCA_APPROVAL, _ORCA_BRIDGE_QUESTION])
+def test_orca_interactive_hook_expires_in_30_minutes_and_broadcasts_resolution(orca_hooks, prompt):
+    client, token, send = orca_hooks
+    before = utc_now()
+    notification = send(**prompt)
+    assert notification["title"] == prompt["notification_title"]
+    assert notification["status"] == "active"
+    expires = datetime.fromisoformat(notification["expires_at"])
+    assert before <= expires - timedelta(minutes=30) <= utc_now()
+
+    with client.websocket_connect("/api/v1/ws", headers=auth(token)) as ws:
+        assert send(hook_event_name="PostToolUse", tool_name=prompt["tool_name"]) is None
+        _assert_auto_resolved(client, token, notification["id"])
+        event = ws.receive_json()
+        assert event["event_type"] == "notification.acknowledged"
+        assert event["notification_id"] == notification["id"]
+        assert event["reason"] == "auto_resolved"
+
+
+@pytest.mark.parametrize("explicit, nested, ttl", [
+    (" Notification ", "PreToolUse", timedelta(hours=24)),
+    (" PreToolUse ", "Notification", timedelta(minutes=30)),
+])
+def test_orca_explicit_event_wins_for_ttl_resolution_and_stop(orca_hooks, explicit, nested, ttl):
+    client, token, send = orca_hooks
+    payload = {
+        **_ORCA_BRIDGE_QUESTION, "hook_event_name": explicit,
+        "metadata": {"hook_event_name": nested, "hookEventName": nested},
+    }
+    before = utc_now()
+    first = send(**payload)
+    assert first["metadata"]["hook_event_name"] == explicit.strip()
+    assert before <= datetime.fromisoformat(first["expires_at"]) - ttl <= utc_now()
+    assert send(hook_event_name=" PostToolUse ", metadata={"hook_event_name": "Notification"},
+                tool_name="orca_question") is None
+    second = send(**payload, turn_id="t2")
+    assert send(hook_event_name=" Stop ", metadata={"hookEventName": "PreToolUse"}) is None
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    if explicit.strip() == "Notification":
+        assert {item["id"] for item in active} == {first["id"], second["id"]}
+    else:
+        assert active == []
+        _assert_auto_resolved(client, token, first["id"])
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ({"hook_event_name": " PermissionRequest "}, "PermissionRequest"),
+    ({"metadata": {"hook_event_name": " PreToolUse ", "hookEventName": "Notification"}}, "PreToolUse"),
+    ({"metadata": {"hook_event_name": "  ", "hookEventName": " PermissionRequest "},
+      "hookEventName": "Notification"}, "PermissionRequest"),
+    ({"hookEventName": " PreToolUse "}, "PreToolUse"),
+])
+def test_orca_canonical_event_fallback_and_nested_posttooluse(orca_hooks, fields, expected):
+    client, token, send = orca_hooks
+    before = utc_now()
+    prompt = send(**{**_ORCA_BRIDGE_QUESTION, "hook_event_name": "   ", **fields})
+    assert prompt["metadata"]["hook_event_name"] == expected
+    assert before <= datetime.fromisoformat(prompt["expires_at"]) - timedelta(minutes=30) <= utc_now()
+    assert send(metadata={"hookEventName": " PostToolUse "}, tool_name="orca_question") is None
+    _assert_auto_resolved(client, token, prompt["id"])
+
+
+@pytest.mark.parametrize("prompt", [_ORCA_BRIDGE_QUESTION, _ORCA_APPROVAL])
+def test_orca_early_resolution_retains_prompt_identity_without_delivery_id(orca_hooks, prompt):
+    client, token, send = orca_hooks
+    for _ in range(2):
+        assert send(hook_event_name="PostToolUse", tool_name=prompt["tool_name"].upper(),
+                    cwd=" i:/projects/X ", session_id=" ORCA-SESSION ", turn_id=" t1 ") is None
+    assert send(**prompt) is None
+    assert client.get("/api/v1/notifications", headers=auth(token)).json() == []
+    events = client.get("/api/v1/events", headers=auth(token)).json()["events"]
+    assert not any(event["event_type"] == "notification.created" for event in events)
+    assert send(**prompt, turn_id="t2")["status"] == "active"
+    assert send(**prompt) is None
+
+
+def _send_hook(client, token, source, **payload):
+    response = client.post(f"/api/v1/hooks/{source}", headers=auth(token), json=payload)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("prompt", [_ORCA_BRIDGE_QUESTION, _ORCA_APPROVAL])
+def test_orca_suppressed_creation_retries_across_restart(tmp_path, prompt):
+    from unittest.mock import AsyncMock
+
+    path = tmp_path / "server.db"
+    identity = {"session_id": "s", "turn_id": "t1", "cwd": "I:/Projects/x", "tool_name": prompt["tool_name"]}
+    request = {**identity, **prompt}
+    with TestClient(create_app(path)) as client:
+        token = bind(client)
+        client.app.state.hub.broadcast = AsyncMock()
+        assert _send_hook(client, token, "orca", **identity, hook_event_name="PostToolUse",
+                          metadata={"delivery_id": "close1"}) is None
+        for _ in range(2):
+            assert _send_hook(client, token, "orca", **request, metadata={"delivery_id": "d1"}) is None
+        client.app.state.hub.broadcast.assert_not_called()
+
+    with TestClient(create_app(path)) as client:
+        client.app.state.hub.broadcast = AsyncMock()
+        for delivery_id in ("d1", "d2"):
+            assert _send_hook(client, token, "orca", **request, metadata={"delivery_id": delivery_id}) is None
+        storage = client.app.state.storage
+        assert storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 1
+        rows = storage._conn.execute("SELECT delivery_id, kind FROM hook_control_deliveries")
+        assert dict(rows) == {"close1": "applied_resolution", "d1": "suppressed_creation", "d2": "suppressed_creation"}
+        # The delivery receipt must independently cover a lost response after prompt-key eviction.
+        with storage._lock, storage._conn:
+            storage._conn.execute("DELETE FROM early_hook_resolutions")
+        assert _send_hook(client, token, "orca", **request, metadata={"delivery_id": "d1"}) is None
+        assert _send_hook(client, token, "orca", **identity, hook_event_name="PostToolUse",
+                          metadata={"delivery_id": "close1"}) is None
+        assert storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+        assert storage._conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
+        client.app.state.hub.broadcast.assert_not_called()
+        new = _send_hook(client, token, "orca", **{**request, "turn_id": "t2"}, metadata={"delivery_id": "d3"})
+        assert new["status"] == "active"
+        client.app.state.hub.broadcast.assert_awaited_once()
+
+
+@pytest.mark.parametrize("source, event, tool", [
+    ("codex", "PermissionRequest", "Bash"),
+    ("claude", "PermissionRequest", "Bash"),
+    ("codex", "PreToolUse", "request_user_input"),
+    ("orca", "PreToolUse", "orca_question"),
+])
+def test_duplicate_posttooluse_does_not_close_next_prompt_or_create_tombstone(tmp_path, source, event, tool):
+    path = tmp_path / "server.db"
+    identity = {"session_id": "s", "turn_id": "t", "tool_name": tool, "cwd": "I:/x", "command": "run"}
+    opening = {**identity, "event_type": "approval_requested", "hook_event_name": event}
+    if source == "orca":
+        opening["notification_title"] = "orca needs input"
+    closing = {**identity, "hook_event_name": "PostToolUse", "metadata": {"delivery_id": "close1"}}
+    with TestClient(create_app(path)) as client:
+        token = bind(client)
+        first = _send_hook(client, token, source, **opening, metadata={"delivery_id": "open1"})
+        for _ in range(2):
+            assert _send_hook(client, token, source, **closing) is None
+        _assert_auto_resolved(client, token, first["id"])
+        assert client.app.state.storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+
+    with TestClient(create_app(path)) as client:
+        second = _send_hook(client, token, source, **opening, metadata={"delivery_id": "open2"})
+        assert second["status"] == "active" and second["id"] != first["id"]
+        assert _send_hook(client, token, source, **closing) is None
+        active = client.get("/api/v1/notifications", headers=auth(token)).json()
+        assert [row["id"] for row in active] == [second["id"]]
+        events = client.get("/api/v1/events", headers=auth(token)).json()["events"]
+        assert [e["notification_id"] for e in events if e["event_type"] == "notification.acknowledged"] == [first["id"]]
+
+
+@pytest.mark.parametrize("source", ["codex", "claude", "orca"])
+def test_ambiguous_posttooluse_replay_cannot_close_later_approval(tmp_path, source):
+    identity = {"session_id": "s", "turn_id": "t", "cwd": "I:/X", "tool_name": "Bash", "command": "npm test"}
+    opening = {**identity, "hook_event_name": "PermissionRequest", "event_type": "approval_requested"}
+    closing = {**identity, "hook_event_name": "PostToolUse", "metadata": {"delivery_id": "close1"}}
+    with TestClient(create_app(tmp_path / "server.db")) as client:
+        token = bind(client)
+        storage = client.app.state.storage
+
+        def open_approval(delivery_id):
+            return _send_hook(client, token, source, **opening, message=f"Allow {delivery_id}?",
+                              metadata={"delivery_id": delivery_id})["id"]
+
+        def active_ids():
+            return {row["id"] for row in client.get("/api/v1/notifications", headers=auth(token)).json()}
+
+        first, second = open_approval("open1"), open_approval("open2")
+        assert first != second
+        assert _send_hook(client, token, source, **closing) is None
+        assert active_ids() == {first, second}
+        assert storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+        receipt = storage._conn.execute(
+            "SELECT kind FROM hook_control_deliveries WHERE source_norm = ? AND delivery_id = 'close1'",
+            (source,),
+        ).fetchone()
+        assert receipt is not None and receipt["kind"] == "applied_resolution"
+        for notification_id in (first, second):
+            response = client.post(f"/api/v1/notifications/{notification_id}/ack", headers=auth(token),
+                                   json={"reason": "user_confirmed"})
+            assert response.status_code == 200 and not response.json()["already_acknowledged"]
+
+        third = open_approval("open3")
+        assert active_ids() == {third}
+        assert _send_hook(client, token, source, **closing) is None
+        assert active_ids() == {third}
+        events = client.get("/api/v1/events", headers=auth(token)).json()["events"]
+        assert not any(e.get("reason") == "auto_resolved" for e in events)
+
+
+@pytest.mark.parametrize("source", ["codex", "claude", "cursor", "devin"])
+def test_unmatched_shared_turn_posttooluse_cannot_suppress_later_approval(tmp_path, source):
+    with TestClient(create_app(tmp_path / "server.db")) as client:
+        token = bind(client)
+        identity = {"session_id": "s", "turn_id": "t", "tool_name": "Bash", "command": "run"}
+        assert _send_hook(client, token, source, **identity, hook_event_name="PostToolUse",
+                          metadata={"delivery_id": "auto-approved"}) is None
+        assert client.app.state.storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+        new = _send_hook(client, token, source, **identity, hook_event_name="PermissionRequest")
+        assert new["status"] == "active"
+        assert _send_hook(client, token, source, **identity, hook_event_name="PostToolUse",
+                          metadata={"delivery_id": "auto-approved"}) is None
+        active = client.get("/api/v1/notifications", headers=auth(token)).json()
+        assert [item["id"] for item in active] == [new["id"]]
+
+
+@pytest.mark.parametrize("fields, alias", [
+    ({"turn_id": "", "metadata": {"generation_id": "g", "prompt_id": "p"}}, "g"),
+    ({"turn_id": "   ", "generation_id": "g"}, "g"),
+    ({"turn_id": None, "turnId": "g"}, "g"),
+    ({"turnId": "", "metadata": {"turn_id": "g"}}, "g"),
+    ({"metadata": {"turn_id": 456, "raw": {"turnId": "456"}}}, "456"),
+    ({"metadata": {"raw": {"turn_id": 456}}}, "456"),
+    ({"metadata": {"turnId": True}}, "True"),
+    ({"generation_id": "g"}, "g"),
+    ({"metadata": {"prompt_id": "p"}}, "p"),
+    ({"toolCall": {"id": "call"}}, "call"),
+])
+def test_orca_replay_requires_explicit_string_turn_on_both_sides(tmp_path, fields, alias):
+    with TestClient(create_app(tmp_path / "server.db")) as client:
+        token = bind(client)
+        post = {"hook_event_name": "PostToolUse", "tool_name": "orca_question"}
+        assert _send_hook(client, token, "orca", **post, **fields) is None
+        assert client.app.state.storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+        assert _send_hook(client, token, "orca", **_ORCA_BRIDGE_QUESTION, turn_id=alias)["status"] == "active"
+        assert _send_hook(client, token, "orca", **post, session_id="other", turn_id=alias) is None
+        new = _send_hook(client, token, "orca", **_ORCA_BRIDGE_QUESTION, session_id="other", **fields)
+        assert new["status"] == "active"
+
+
+def test_orca_turn_aliases_and_strict_delivery_ids(orca_hooks):
+    client, token, send = orca_hooks
+    for index, value in enumerate((456, True, "  ")):
+        identity = {"session_id": f"s{index}", "tool_name": "orca_question"}
+        assert _send_hook(client, token, "orca", **identity, hook_event_name="PostToolUse",
+                          turnId=" t ", delivery_id=value) is None
+        assert _send_hook(client, token, "orca", **_ORCA_BRIDGE_QUESTION, session_id=f"s{index}",
+                          metadata={"raw": {"turnId": "t"}, "delivery_id": value}) is None
+    assert client.app.state.storage._conn.execute("SELECT COUNT(*) FROM hook_control_deliveries").fetchone()[0] == 0
+    assert send(**_ORCA_BRIDGE_QUESTION, metadata={"delivery_id": "456"})["status"] == "active"
+
+
+def test_orca_early_resolution_is_scoped_to_device_and_full_key(orca_hooks):
+    client, token, send = orca_hooks
+    assert send(hook_event_name="PostToolUse", tool_name="orca_question", command="RUN") is None
+    prompt = {**_ORCA_BRIDGE_QUESTION, "command": "run"}
+    other = bind(client, name="other")
+    for source, sender in (("orca", other), ("other", token)):
+        response = client.post(f"/api/v1/hooks/{source}", headers=auth(sender), json={
+            **prompt, "session_id": "orca-session", "turn_id": "t1", "cwd": "I:/Projects/x",
+        })
+        assert response.json()["status"] == "active"
+    for change in (
+        {"turn_id": "T1"}, {"turn_id": " "}, {"session_id": "other"}, {"cwd": "elsewhere"},
+        {"tool_name": "other"}, {"command": "other"}, {"hook_event_name": "Notification"},
+        {"notification_title": "ordinary update"},
+    ):
+        assert send(**{**prompt, **change})["status"] == "active"
+    assert send(**prompt) is None
+
+
+def test_orca_empty_turn_and_expired_early_resolution_never_suppress(orca_hooks):
+    client, _, send = orca_hooks
+    storage = client.app.state.storage
+    for turn in (None, "", "  "):
+        assert send(hook_event_name="PostToolUse", tool_name="orca_question", turn_id=turn) is None
+    assert storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+    assert send(hook_event_name="PostToolUse", tool_name="orca_question") is None
+    with storage._lock, storage._conn:
+        row = storage._conn.execute("SELECT * FROM early_hook_resolutions").fetchone()
+        lifetime = datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["resolved_at"])
+        assert lifetime == timedelta(days=1)
+        storage._conn.execute("UPDATE early_hook_resolutions SET expires_at = ?", (utc_now().isoformat(),))
+    assert send(**_ORCA_QUESTION)["status"] == "active"
+    assert storage._conn.execute("SELECT COUNT(*) FROM early_hook_resolutions").fetchone()[0] == 0
+    assert send(**_ORCA_QUESTION, turn_id="")["status"] == "active"
+
+
+def test_orca_early_resolutions_bounded_per_device_and_pruned_on_restart(tmp_path, monkeypatch):
+    import app.storage
+
+    monkeypatch.setattr(app.storage, "_EARLY_RESOLUTION_DEVICE_LIMIT", 2)
+    monkeypatch.setattr(app.storage, "_HOOK_CONTROL_DEVICE_LIMIT", 2)
+    path = tmp_path / "server.db"
+    with TestClient(create_app(path)) as client:
+        first, second = bind(client), bind(client, name="other")
+        for token, turn in ((first, "old"), (second, "other"), (first, "new"), (first, "latest")):
+            response = client.post("/api/v1/hooks/orca", headers=auth(token), json={
+                "hook_event_name": "PostToolUse", "tool_name": "orca_question", "turn_id": turn,
+                "delivery_id": f" close-{turn} ",
+            })
+            assert response.status_code == 200 and response.json() is None
+        storage = client.app.state.storage
+        with storage._lock, storage._conn:
+            assert {row[0] for row in storage._conn.execute("SELECT turn_id FROM early_hook_resolutions")} == {
+                "other", "new", "latest",
+            }
+            receipts = storage._conn.execute("SELECT * FROM hook_control_deliveries").fetchall()
+            assert {row["delivery_id"] for row in receipts} == {"close-other", "close-new", "close-latest"}
+            for row in receipts:
+                lifetime = datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["recorded_at"])
+                assert lifetime == timedelta(hours=24)
+            storage._conn.execute("UPDATE hook_control_deliveries SET expires_at = ? WHERE delivery_id = 'close-new'",
+                                  (utc_now().isoformat(),))
+            storage._conn.execute("UPDATE early_hook_resolutions SET expires_at = ? WHERE turn_id = 'new'",
+                                  (utc_now().isoformat(),))
+    with TestClient(create_app(path)) as client:
+        rows = client.app.state.storage._conn.execute("SELECT turn_id FROM early_hook_resolutions")
+        assert {row[0] for row in rows} == {"other", "latest"}
+        receipts = client.app.state.storage._conn.execute("SELECT delivery_id FROM hook_control_deliveries")
+        assert {row[0] for row in receipts} == {"close-other", "close-latest"}
+        response = client.post("/api/v1/hooks/orca", headers=auth(first), json={
+            **_ORCA_BRIDGE_QUESTION, "turn_id": "latest",
+        })
+        assert response.status_code == 200 and response.json() is None
+
+
+@pytest.mark.parametrize("event", ["Stop", "StopFailure"])
+def test_orca_delayed_finalization_compares_client_timestamps_only(orca_hooks, event):
+    client, token, send = orca_hooks
+    earlier = send(**_ORCA_BRIDGE_QUESTION, occurred_at="2026-02-01T09:59:59")
+    equal = send(**_ORCA_APPROVAL, turn_id="equal", metadata={"occurred_at": "2026-02-01T18:00:00+08:00"})
+    missing = send(**_ORCA_BRIDGE_QUESTION, turn_id="missing")
+    invalid = send(**_ORCA_APPROVAL, turn_id="invalid", metadata={"raw": {"occurred_at": "bad"}})
+    newer = send(**_ORCA_BRIDGE_QUESTION, turn_id="newer",
+                 metadata={"raw": {"occurred_at": "2026-02-01T10:00:00.001Z"}})
+    assert earlier["metadata"]["hook_occurred_at"] == "2026-02-01T09:59:59+00:00"
+    assert equal["metadata"]["hook_occurred_at"] == "2026-02-01T10:00:00+00:00"
+    assert newer["metadata"]["hook_occurred_at"] == "2026-02-01T10:00:00.001000+00:00"
+    assert "hook_occurred_at" not in invalid["metadata"]
+    send(hook_event_name=" ", metadata={
+        "hookEventName": f" {event} ", "raw": {"occurred_at": "2026-02-01T10:00:00Z"},
+    })
+    events = client.get("/api/v1/events", headers=auth(token)).json()["events"]
+    assert {
+        e["notification_id"] for e in events
+        if e["event_type"] == "notification.acknowledged" and e["reason"] == "session_finalized"
+    } == {earlier["id"], equal["id"], missing["id"], invalid["id"]}
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    assert newer["id"] in {item["id"] for item in active}
+    send(hook_event_name=event, occurred_at="malformed")
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    assert newer["id"] not in {item["id"] for item in active}
+
+
+@pytest.mark.parametrize("tool, turn", [("orca_question", "t2"), ("orca_approval", "t1")])
+def test_orca_posttooluse_requires_matching_tool_and_turn(orca_hooks, tool, turn):
+    client, token, send = orca_hooks
+    question = send(**_ORCA_QUESTION)
+    assert send(hook_event_name="PostToolUse", tool_name=tool, turn_id=turn) is None
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    assert [item["id"] for item in active] == [question["id"]]
+
+
+@pytest.mark.parametrize("event, title", [("Stop", "orca completed"), ("StopFailure", "orca failed")])
+def test_orca_finalization_only_clears_interactive_prompts_in_session(orca_hooks, event, title):
+    client, token, send = orca_hooks
+    question = send(**_ORCA_BRIDGE_QUESTION)
+    approval = send(**_ORCA_APPROVAL, turn_id="t2")
+    other = send(**_ORCA_QUESTION, session_id="another-session")
+    ordinary = send(hook_event_name="Notification", notification_title="orca update")
+    final = send(hook_event_name=event, notification_title=title, message="Result")
+
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    assert {item["id"] for item in active} == {other["id"], ordinary["id"], final["id"]}
+    events = client.get("/api/v1/events", headers=auth(token)).json()["events"]
+    assert {
+        e["notification_id"] for e in events
+        if e["event_type"] == "notification.acknowledged" and e["reason"] == "session_finalized"
+    } == {question["id"], approval["id"]}
+
+
+def test_orca_needs_input_title_alone_does_not_shorten_ttl_or_auto_resolve(orca_hooks):
+    client, token, send = orca_hooks
+    before = utc_now()
+    ordinary = send(hook_event_name="Notification", notification_title="orca needs input",
+                    tool_name="orca_question", event_type="input_requested")
+    expires = datetime.fromisoformat(ordinary["expires_at"])
+    assert before <= expires - timedelta(hours=24) <= utc_now()
+    manual = client.post("/api/v1/notifications", headers=auth(token), json={
+        "source": "orca", "session_id": "orca-session", "title": "orca needs input",
+        "body": "Manual", "expires_at": expires.isoformat(),
+        "metadata": {"tool_name": "orca_question", "turn_id": "t2", "cwd": "I:/Projects/x"},
+    })
+    assert manual.status_code == 200, manual.text
+    assert send(hook_event_name="PostToolUse", tool_name="orca_question") is None
+    assert send(hook_event_name="PostToolUse", tool_name="orca_question", turn_id="t2") is None
+    assert send(hook_event_name="Stop", notification_title="orca completed") is None
+    active = client.get("/api/v1/notifications", headers=auth(token)).json()
+    assert {item["id"] for item in active} == {ordinary["id"], manual.json()["id"]}
+    assert all(datetime.fromisoformat(item["expires_at"]) == expires for item in active)
+
+
+def test_orca_legacy_prompts_are_cleaned_as_permissions_and_excluded_from_noise(tmp_path):
+    from app.schemas import EventType, NotificationCreate
+    from app.storage import Storage
+
+    path = tmp_path / "server.db"
+    storage = Storage(path)
+
+    def seed(title, **metadata):
+        notification, _ = storage.create_notification(NotificationCreate(
+            source="orca", session_id="legacy", title=title, body="Legacy", metadata=metadata,
+        ))
+        return notification.id
+
+    # Force a noise match so only the interactive exemption protects these rows.
+    prompts = {
+        seed(p["notification_title"], hook_event_name=f" {p['hook_event_name']} ", hook_status="idle")
+        for p in (_ORCA_QUESTION, _ORCA_APPROVAL)
+    }
+    manual = seed("orca needs input")
+    ordinary = seed("orca needs approval", hook_event_name="Notification")
+    idle = seed("orca update", hook_event_name="Notification", hook_status="idle")
+    assert [e.notification_id for e in storage.acknowledge_legacy_noise_notifications()] == [idle]
+    storage.close()
+
+    app = create_app(path)
+    with TestClient(app):
+        storage = app.state.storage
+        assert {n.id for n in storage.list_notifications([NotificationStatus.active])} == {manual, ordinary}
+        events = [
+            e for e in storage.events_after(None)
+            if e.event_type == EventType.notification_acknowledged and e.reason == "migration_cleanup"
+        ]
+        assert {e.notification_id for e in events} == prompts | {idle}
+        assert storage.acknowledge_legacy_permission_requests() == []
+
+
 def test_posttooluse_resolves_dsh_interactive_question(tmp_path):
     client = TestClient(create_app(tmp_path / "server.db"))
     token = bind(client)

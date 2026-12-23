@@ -53,7 +53,13 @@ from .schemas import (
     new_id,
     utc_now,
 )
-from .hook_policy import is_noise_hook_event
+from .hook_policy import (
+    effective_hook_event_name,
+    is_interactive_confirmation_notification,
+    is_noise_hook_event,
+    parse_hook_occurred_at,
+    strict_hook_id,
+)
 from .storage import AuthenticationError, LastAdministratorError, PublishLimitError, Storage
 from .security import sha256_text
 from .payload_limits import PayloadValidationError, RequestBodyLimitMiddleware, validate_metadata
@@ -64,7 +70,7 @@ configure_server_logging()
 # request 等若无对应 PostToolUse resolve(用户拒绝 / Notification 超时提醒 / 历史堆积),
 # 靠 TTL 兜底,避免永远 active、被客户端重启 reload 重显。
 HOOK_NOTIFICATION_TTL = timedelta(hours=int(os.getenv("SESSION_NOTIFY_HOOK_TTL_HOURS", "24")))
-# approval 类(needs confirmation)通知即时性强,用短 TTL:即便无 PostToolUse resolve、也无
+# 交互提问和审批通知即时性强,用短 TTL:即便无 PostToolUse resolve、也无
 # 会话结束清理,也不会长期 active 被客户端重启 reload 重显。其它 hook 通知维持 24h。
 HOOK_PERMISSION_TTL = timedelta(minutes=int(os.getenv("SESSION_NOTIFY_PERMISSION_TTL_MINUTES", "30")))
 # 会话结束类 hook:到达即代表该会话的旧 permission request 必然已无意义(用户已拒绝/已处理/
@@ -132,6 +138,18 @@ def _resolve_hook_body(payload: HookPayload) -> tuple[str, bool]:
     return "Session event received.", True
 
 
+def _strict_early_resolution_turn_id(payload: HookPayload) -> str | None:
+    """Read the original wire identity before legacy matching promotes other IDs."""
+    if "turn_id" in payload.model_fields_set:
+        return strict_hook_id(payload.turn_id)
+    for fields in (payload.model_extra, payload.metadata, payload.metadata.get("raw")):
+        if isinstance(fields, dict):
+            for key in ("turn_id", "turnId"):
+                if key in fields:
+                    return strict_hook_id(fields[key])
+    return None
+
+
 def _hook_metadata(payload: HookPayload, body_generated: bool) -> dict[str, object]:
     extra = payload.model_extra or {}
     raw = payload.metadata.get("raw") if isinstance(payload.metadata.get("raw"), dict) else {}
@@ -170,16 +188,24 @@ def _hook_metadata(payload: HookPayload, body_generated: bool) -> dict[str, obje
     tool_name = payload.tool_name or tool_call.get("name")
     metadata: dict[str, object] = {
         "hook_event_type": payload.event_type,
-        "hook_event_name": payload.hook_event_name,
         "hook_status": payload.hook_status,
         "notification_type": payload.notification_type,
         "cwd": payload.cwd,
         "transcript_path": payload.transcript_path,
         "tool_name": tool_name,
+        "command": payload.command,
         "permission_mode": payload.permission_mode,
         **extra,
         **payload.metadata,
+        "hook_event_name": payload.hook_event_name,
     }
+    metadata.pop("hookEventName", None)
+    metadata.pop("hook_occurred_at", None)
+    for fields in (extra, payload.metadata, raw):
+        occurred_at = parse_hook_occurred_at(fields.get("occurred_at"))
+        if occurred_at is not None:
+            metadata["hook_occurred_at"] = occurred_at.isoformat()
+            break
     if turn_id:
         metadata["turn_id"] = turn_id
     if payload.tool_input is not None:
@@ -222,7 +248,7 @@ def _hook_delivery_dedupe_key(
         # The bridge's per-delivery UUID and the App Server transport describe
         # the same terminal failure. Prefer its stable session/turn identity.
         return terminal_key
-    delivery_id = str(metadata.get("delivery_id") or "").strip()
+    delivery_id = strict_hook_id(metadata.get("delivery_id"))
     if delivery_id:
         return json.dumps(
             ["hook_delivery", source.lower(), delivery_id],
@@ -622,8 +648,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         device: DevicePublic = Depends(current_device),
     ) -> Optional[NotificationPublic]:
         storage.admit_publication(device.id, len(payload.model_dump_json().encode("utf-8")))
+        # Normalize once before title, body, suppression, persistence and control routing.
+        payload.hook_event_name = effective_hook_event_name(
+            payload.hook_event_name, payload.metadata, payload.model_extra,
+        ) or None
         level, title = _resolve_hook_notification(source, payload)
         body, body_generated = _resolve_hook_body(payload)
+        early_turn_id = _strict_early_resolution_turn_id(payload) if source.strip().lower() == "orca" else None
         hook_meta = validate_metadata(_hook_metadata(payload, body_generated))
         hook_meta.setdefault("ingest_source", "hook_bridge")
         dedupe_key = _hook_delivery_dedupe_key(source, payload, hook_meta, title)
@@ -642,15 +673,17 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         notification: Optional[NotificationPublic] = None
         events_to_broadcast: list[SyncEvent] = []
         if not suppress and device.hook_notifications_enabled:
-            # approval 类(needs confirmation)即时性强,用短 TTL;其它 hook 通知维持默认 24h。
-            permission_ttl = HOOK_PERMISSION_TTL if "needs confirmation" in title else HOOK_NOTIFICATION_TTL
+            interactive = is_interactive_confirmation_notification(
+                title, hook_meta, hook_event_name=payload.hook_event_name,
+            )
+            ttl = HOOK_PERMISSION_TTL if interactive else HOOK_NOTIFICATION_TTL
             request = NotificationCreate(
                 source=source,
                 session_id=payload.session_id or "local",
                 title=title,
                 body=body,
                 level=level,
-                expires_at=utc_now() + permission_ttl,
+                expires_at=utc_now() + ttl,
                 metadata=hook_meta,
             )
             notification, event = storage.create_notification(
@@ -659,11 +692,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 dedupe_key=dedupe_key,
                 correlate_claude_approval=True,
                 enforce_hook_policy=True,
+                early_turn_id=early_turn_id,
             )
             if event is not None:
                 events_to_broadcast.append(event)
         if valid_signal and (notification is not None or isinstance(signal, (CodexAsyncQuestionAnswered, CodexAsyncQuestionsAnswered))):
-            delivery_id = str(hook_meta.get("delivery_id") or "")
+            delivery_id = strict_hook_id(hook_meta.get("delivery_id"))
             if delivery_id:
                 resolved_events = storage.correlate_codex_async_question(
                     device_id=device.id, session_id=payload.session_id, delivery_id=delivery_id,
@@ -684,13 +718,14 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         # 仅 resolve 唯一匹配的活跃 PermissionRequest / PreToolUse 提问；歧义时保持
         # active，交给会话结束或 TTL 兜底。Codex 异步提问不走这条路径(PostToolUse 会
         # 在用户回答前到达)。PostToolUse 本身被 suppress(不创建通知),但此副作用必须保留。
-        if (payload.hook_event_name or "").lower() == "posttooluse":
+        if event_name == "posttooluse":
             resolved = storage.resolve_pending_permission(
                 source=source,
                 session_id=payload.session_id or "local",
                 metadata=hook_meta,
                 device_id=device.id,
                 reason="auto_resolved",
+                early_turn_id=early_turn_id,
             )
             if resolved is not None:
                 await publish(resolved)
@@ -698,7 +733,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         # 会话中断,不会有 PostToolUse 到达)。按会话批量 acknowledge 兜底清理,覆盖
         # resolve_pending_permission(只处理 PostToolUse)漏掉的拒绝/中断场景,避免短 TTL
         # 窗口内客户端重启 reload 重显。
-        if (payload.hook_event_name or "").lower() in _HOOK_EVENTS_THAT_FINALIZE_SESSION:
+        if event_name in _HOOK_EVENTS_THAT_FINALIZE_SESSION:
             preserved_notification_id = (
                 notification.id
                 if notification is not None and _is_plan_mode_stop(payload)
@@ -709,6 +744,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 session_id=payload.session_id or "local",
                 device_id=device.id,
                 reason="session_finalized",
+                finalized_at=parse_hook_occurred_at(hook_meta.get("hook_occurred_at")),
                 exclude_notification_id=preserved_notification_id,
             ):
                 await publish(ev)

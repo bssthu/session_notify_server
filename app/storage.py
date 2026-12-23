@@ -36,7 +36,15 @@ from .schemas import (
     new_id,
     utc_now,
 )
-from .hook_policy import is_codex_permission_request, is_noise_hook_event
+from .hook_policy import (
+    INTERACTIVE_TOOL_EVENTS,
+    effective_hook_event_name,
+    is_codex_permission_request,
+    is_interactive_confirmation_notification,
+    is_noise_hook_event,
+    parse_hook_occurred_at,
+    strict_hook_id,
+)
 from .privacy import (
     canonicalize_privacy_metadata,
     redact_event_for_device,
@@ -81,6 +89,9 @@ _HISTORY_MACHINE_OPTION_LIMIT = 100
 _HISTORY_AGENT_OPTION_LIMIT = 50
 _HISTORY_TAG_OPTION_LIMIT = 100
 _CLAUDE_APPROVAL_CORRELATION_WINDOW = timedelta(seconds=30)
+_HOOK_REPLAY_TTL = timedelta(hours=24)
+_EARLY_RESOLUTION_DEVICE_LIMIT = 500
+_HOOK_CONTROL_DEVICE_LIMIT = 500
 
 
 def _is_codex_async_question(source: str, metadata: dict[str, Any]) -> bool:
@@ -102,10 +113,10 @@ def _is_posttooluse_resolvable_notification(notification: NotificationPublic) ->
     metadata = notification.metadata if isinstance(notification.metadata, dict) else {}
     if _is_codex_async_question(notification.source, metadata):
         return False
-    if "needs confirmation" not in (notification.title or "").lower():
+    if not is_interactive_confirmation_notification(notification.title, metadata):
         return False
-    event_name = _metadata_text(metadata, "hook_event_name", "hookEventName").lower()
-    if event_name in {"permissionrequest", "pretooluse"}:
+    event_name = effective_hook_event_name(metadata=metadata, extra=metadata.get("raw")).lower()
+    if event_name in INTERACTIVE_TOOL_EVENTS:
         return True
     # Older merges selected the generic Notification body and overwrote the
     # PermissionRequest event name. Only accept records with evidence of that
@@ -273,7 +284,9 @@ def _history_contains_pattern(value: str | None) -> str | None:
 # 关键:command 必须优先从 metadata.raw 取 —— incoming(payload 经 _hook_metadata)与
 # stored(notification.metadata)的 raw 同源(同一份 bridge metadata.raw),保证两端
 # 一致;顶层 payload.command 已被 Bridge FormatSummary 截断，仅作旧数据兜底。
-def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) -> str:
+def _hook_resolution_key(
+    *, source: str, session_id: str | None, metadata: Any,
+) -> tuple[str, str, str, str, str]:
     meta = metadata if isinstance(metadata, dict) else {}
     raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
     tool_call = (
@@ -292,6 +305,9 @@ def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) 
     def norm(value: Any) -> str:
         return str(value or "").strip().lower()
 
+    def input_command(value: Any) -> str:
+        return norm(value.get("command")) if isinstance(value, dict) else ""
+
     cwd = norm(meta.get("cwd")) or norm(raw.get("cwd"))
     tool_name = (
         norm(meta.get("tool_name")) or norm(meta.get("toolName"))
@@ -301,22 +317,22 @@ def _hook_resolution_key(*, source: str, session_id: str | None, metadata: Any) 
     # rawToolCommand 顺序:raw.command → raw.tool_input.command → metadata 兜底。
     command = (
         norm(raw.get("command"))
-        or norm((raw.get("tool_input") or {}).get("command"))
-        or norm((raw.get("toolInput") or {}).get("command"))
+        or input_command(raw.get("tool_input"))
+        or input_command(raw.get("toolInput"))
         or norm(tool_call_args.get("CommandLine"))
         or norm(tool_call_args.get("commandLine"))
         or norm(tool_call_args.get("command"))
         or norm(meta.get("command"))
-        or norm((meta.get("tool_input") or {}).get("command"))
-        or norm((meta.get("toolInput") or {}).get("command"))
+        or input_command(meta.get("tool_input"))
+        or input_command(meta.get("toolInput"))
     )
-    return "".join([
+    return (
         norm(source) or "session",
         norm(session_id) or "local",
         cwd,
         tool_name,
         command,
-    ])
+    )
 
 
 def _hook_turn_id(metadata: Any) -> str:
@@ -597,6 +613,36 @@ class Storage:
                     FOREIGN KEY(device_id) REFERENCES devices(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS early_hook_resolutions (
+                    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    source_norm TEXT NOT NULL,
+                    session_id_norm TEXT NOT NULL,
+                    cwd_norm TEXT NOT NULL,
+                    tool_name_norm TEXT NOT NULL,
+                    command_norm TEXT NOT NULL,
+                    turn_id TEXT NOT NULL CHECK (turn_id <> ''),
+                    resolved_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    PRIMARY KEY(device_id, source_norm, session_id_norm, cwd_norm,
+                                tool_name_norm, command_norm, turn_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_early_hook_expiry ON early_hook_resolutions(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_early_hook_device_time
+                ON early_hook_resolutions(device_id, resolved_at);
+
+                CREATE TABLE IF NOT EXISTS hook_control_deliveries (
+                    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    source_norm TEXT NOT NULL,
+                    delivery_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('suppressed_creation', 'applied_resolution')),
+                    recorded_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    PRIMARY KEY(device_id, source_norm, delivery_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_hook_control_expiry ON hook_control_deliveries(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_hook_control_device_time
+                ON hook_control_deliveries(device_id, recorded_at);
+
                 -- Keep answered question history too: identical wording asked
                 -- again cannot safely be paired by a quoted title alone.
                 CREATE TABLE IF NOT EXISTS codex_async_questions (
@@ -645,6 +691,7 @@ class Storage:
             )
             # Serialize migrations across server workers too.
             self._conn.execute("BEGIN IMMEDIATE")
+            self._prune_hook_replays_locked(utc_now())
             self._ensure_device_role_columns()
             self._ensure_device_columns()
             self._ensure_notification_columns()
@@ -1449,6 +1496,7 @@ class Storage:
         dedupe_key: str | None = None,
         correlate_claude_approval: bool = False,
         enforce_hook_policy: bool = False,
+        early_turn_id: str | None = None,
     ) -> tuple[NotificationPublic | None, SyncEvent | None]:
         now = utc_now()
         notification = NotificationPublic(
@@ -1477,6 +1525,10 @@ class Storage:
                 (origin_device.id,),
             ).fetchone() if origin_device else None
             if enforce_hook_policy and policy and not policy["hook_notifications_enabled"]:
+                return None, None
+            if enforce_hook_policy and origin_device and self._suppress_hook_replay_locked(
+                origin_device.id, notification, early_turn_id,
+            ):
                 return None, None
             silent = bool(policy and policy["silent_notifications"])
             if correlate_claude_approval:
@@ -2074,6 +2126,105 @@ class Storage:
             )
         return events
 
+    def _prune_hook_replays_locked(self, now: datetime) -> None:
+        self._conn.execute("DELETE FROM early_hook_resolutions WHERE expires_at <= ?", (_dt(now),))
+        self._conn.execute("DELETE FROM hook_control_deliveries WHERE expires_at <= ?", (_dt(now),))
+
+    def _has_hook_control_delivery_locked(
+        self, device_id: str, source_norm: str, delivery_id: str, kind: str, now: datetime,
+    ) -> bool:
+        return self._conn.execute(
+            """
+            SELECT 1 FROM hook_control_deliveries
+            WHERE device_id = ? AND source_norm = ? AND delivery_id = ? AND kind = ? AND expires_at > ?
+            """,
+            (device_id, source_norm, delivery_id, kind, _dt(now)),
+        ).fetchone() is not None
+
+    def _record_hook_control_delivery_locked(
+        self, device_id: str, source_norm: str, delivery_id: str, kind: str, now: datetime,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO hook_control_deliveries (device_id, source_norm, delivery_id, kind, recorded_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET kind = excluded.kind, recorded_at = excluded.recorded_at,
+                                      expires_at = excluded.expires_at
+            """,
+            (device_id, source_norm, delivery_id, kind, _dt(now), _dt(now + _HOOK_REPLAY_TTL)),
+        )
+        self._conn.execute(
+            """
+            DELETE FROM hook_control_deliveries WHERE rowid IN (
+                SELECT rowid FROM hook_control_deliveries WHERE device_id = ?
+                ORDER BY recorded_at DESC, rowid DESC LIMIT -1 OFFSET ?
+            )
+            """,
+            (device_id, _HOOK_CONTROL_DEVICE_LIMIT),
+        )
+
+    def _suppress_hook_replay_locked(
+        self, device_id: str, notification: NotificationPublic, early_turn_id: str | None,
+    ) -> bool:
+        # Only Orca uses a unique per-prompt turn ID. Other tools reuse it across calls.
+        source_norm = notification.source.strip().lower()
+        if source_norm != "orca":
+            return False
+        metadata = notification.metadata
+        delivery_id = strict_hook_id(metadata.get("delivery_id"))
+        now = utc_now()
+        if delivery_id and self._has_hook_control_delivery_locked(
+            device_id, source_norm, delivery_id, "suppressed_creation", now,
+        ):
+            return True
+        if (
+            not early_turn_id
+            or effective_hook_event_name(metadata=metadata).lower() not in INTERACTIVE_TOOL_EVENTS
+            or not is_interactive_confirmation_notification(notification.title, metadata)
+        ):
+            return False
+        key = _hook_resolution_key(
+            source=notification.source, session_id=notification.session_id, metadata=metadata,
+        )
+        self._prune_hook_replays_locked(now)
+        # Keep the prompt identity even if the Bridge retries with a new delivery ID.
+        resolved = self._conn.execute(
+            """
+            SELECT 1 FROM early_hook_resolutions
+            WHERE device_id = ? AND source_norm = ? AND session_id_norm = ? AND cwd_norm = ?
+              AND tool_name_norm = ? AND command_norm = ? AND turn_id = ? AND expires_at > ?
+            """,
+            (device_id, *key, early_turn_id, _dt(now)),
+        ).fetchone()
+        if resolved is None:
+            return False
+        if delivery_id:
+            self._record_hook_control_delivery_locked(device_id, source_norm, delivery_id, "suppressed_creation", now)
+        return True
+
+    def _record_early_hook_resolution_locked(
+        self, device_id: str, key: tuple[str, str, str, str, str], turn_id: str, now: datetime,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO early_hook_resolutions (
+                device_id, source_norm, session_id_norm, cwd_norm, tool_name_norm, command_norm,
+                turn_id, resolved_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET resolved_at = excluded.resolved_at, expires_at = excluded.expires_at
+            """,
+            (device_id, *key, turn_id, _dt(now), _dt(now + _HOOK_REPLAY_TTL)),
+        )
+        self._conn.execute(
+            """
+            DELETE FROM early_hook_resolutions WHERE rowid IN (
+                SELECT rowid FROM early_hook_resolutions WHERE device_id = ?
+                ORDER BY resolved_at DESC, rowid DESC LIMIT -1 OFFSET ?
+            )
+            """,
+            (device_id, _EARLY_RESOLUTION_DEVICE_LIMIT),
+        )
+
     def resolve_pending_permission(
         self,
         *,
@@ -2082,6 +2233,7 @@ class Storage:
         metadata: dict[str, Any],
         device_id: str,
         reason: str,
+        early_turn_id: str | None = None,
     ) -> SyncEvent | None:
         """PostToolUse 到达时,按基础键与 turn_id resolve 唯一匹配的活跃审批。
 
@@ -2092,12 +2244,29 @@ class Storage:
         双方都有 turn_id 时必须相等；同一 turn 命中多条视为歧义并保持 no-op。为兼容
         旧 Bridge/历史通知，仅在没有带其它 turn_id 的候选且恰好只有一条 legacy 候选
         时回退。incoming 缺少 turn_id 时也只接受唯一基础键候选。宁可交给会话结束或
-        TTL 兜底，也不错误清除仍在等待用户的审批。
+        TTL 兜底，也不错误清除仍在等待用户的审批。Orca 带独立 turn_id 的信号先于提问到达时，
+        短期记录相同设备和配对键，避免重放已回答的提问。
         """
         incoming_key = _hook_resolution_key(source=source, session_id=session_id, metadata=metadata)
         incoming_turn_id = _hook_turn_id(metadata)
-        now = utc_now()
+        source_norm = incoming_key[0]
+        delivery_id = strict_hook_id(metadata.get("delivery_id"))
         with self._lock, self._conn:
+            # Serialize the lookup and any early resolution with concurrent hook creation.
+            self._conn.execute("BEGIN IMMEDIATE")
+            now = utc_now()
+            if delivery_id and self._has_hook_control_delivery_locked(
+                device_id, source_norm, delivery_id, "applied_resolution", now,
+            ):
+                return None
+            # Reserve the delivery before matching. Even an ambiguous or unmatched
+            # close must not be retried against a different set of active prompts.
+            if delivery_id or early_turn_id:
+                self._prune_hook_replays_locked(now)
+            if delivery_id:
+                self._record_hook_control_delivery_locked(
+                    device_id, source_norm, delivery_id, "applied_resolution", now,
+                )
             scope, scope_values = self._viewer_scope_sql(device_id, "origin_device_id")
             rows = self._conn.execute(
                 f"SELECT * FROM notifications WHERE deleted_at IS NULL AND status = ? AND {scope} ORDER BY created_at DESC",
@@ -2125,16 +2294,19 @@ class Storage:
                     for notification, stored_turn_id in candidates
                     if stored_turn_id == incoming_turn_id
                 ]
-                if len(exact) == 1:
+                if len(exact) > 1:
+                    # Ambiguous active matches are not an early resolution.
+                    return None
+                if exact:
                     matched = exact[0]
-                elif not exact and all(not stored_turn_id for _, stored_turn_id in candidates):
-                    legacy = [notification for notification, _ in candidates]
-                    if len(legacy) == 1:
-                        matched = legacy[0]
+                elif len(candidates) == 1 and not candidates[0][1]:
+                    matched = candidates[0][0]
             elif len(candidates) == 1:
                 matched = candidates[0][0]
 
             if matched is None:
+                if source_norm == "orca" and early_turn_id:
+                    self._record_early_hook_resolution_locked(device_id, incoming_key, early_turn_id, now)
                 return None
 
             self._conn.execute(
@@ -2312,6 +2484,7 @@ class Storage:
         device_id: str,
         reason: str,
         exclude_notification_id: str | None = None,
+        finalized_at: datetime | None = None,
     ) -> list[SyncEvent]:
         """会话级兜底清理:把同一 (source, session_id) 下所有 active 的 permission
         request 置为 acknowledged。不依赖 command 配对键,覆盖 PostToolUse 不会到达的
@@ -2344,11 +2517,15 @@ class Storage:
                     # Codex can receive the answer in a later turn; Stop does not
                     # mean an asynchronous question was answered or dismissed.
                     continue
-                # approval 类(needs confirmation)都清理:claude 一次权限请求会产生
+                # 交互提问和审批都清理:claude 一次权限请求会产生
                 # PermissionRequest 与 Notification(permission_prompt) 两条通知,
                 # 二者都要在会话结束时清掉,否则任一残留都会被重启 reload 重显。
-                if "needs confirmation" not in (notification.title or "").lower():
+                if not is_interactive_confirmation_notification(notification.title, notification.metadata):
                     continue
+                if finalized_at is not None:
+                    occurred_at = parse_hook_occurred_at(notification.metadata.get("hook_occurred_at"))
+                    if occurred_at is not None and occurred_at > finalized_at:
+                        continue
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO acks(notification_id, device_id, ack_at, reason)
@@ -2511,7 +2688,7 @@ class Storage:
         return count
 
     def acknowledge_legacy_permission_requests(self, reason: str = "migration_cleanup") -> list[SyncEvent]:
-        """一次性迁移:把所有 active 且 hook_event_name=permissionrequest 的历史残留
+        """一次性迁移:把仍为 active 的历史交互提问和审批 hook 通知
         置为 acknowledged。幂等 —— 只动 status=active 的。用于 resolve 机制(main.py
         d67e95d, 2026-06-19)上线前的历史堆积,避免它们在客户端重启时 reload 重显。
 
@@ -2527,15 +2704,14 @@ class Storage:
                 (NotificationStatus.active.value,),
             ).fetchall()
             for row in rows:
-                # approval 类(needs confirmation)都清理(PermissionRequest 与 Notification
-                # permission_prompt 两类);但仅限 hook 来源,排除用户手动创建的同名通知。
-                if "needs confirmation" not in (row["title"] or "").lower():
-                    continue
                 try:
                     metadata = json.loads(row["metadata"]) if row["metadata"] else {}
                 except (TypeError, ValueError):
                     metadata = {}
-                if not metadata.get("hook_event_name"):
+                # 仅限 hook 来源,排除用户手动创建的同名通知。
+                if not isinstance(metadata, dict) or not metadata.get("hook_event_name"):
+                    continue
+                if not is_interactive_confirmation_notification(row["title"], metadata):
                     continue
                 if _is_codex_async_question(row["source"], metadata):
                     continue
@@ -2565,7 +2741,7 @@ class Storage:
     def acknowledge_legacy_noise_notifications(self, reason: str = "migration_cleanup") -> list[SyncEvent]:
         """一次性迁移:把 active 的噪声类 hook 通知(PostToolUse/idle/paused/无内容 completed)
         置为 acknowledged,清空"服务端创建层过滤"上线前堆积的历史(实测 PostToolUse 占 active
-        的 95%)。幂等——只动 status=active。排除 needs-confirmation(保留未处理权限请求);判定
+        的 95%)。幂等——只动 status=active。保留未处理的交互提问和审批通知;判定
         委托 hook_policy.is_noise_hook_event,与创建过滤同策略,故 failure/有内容的通知保留。
         不写 acks 表(外键约束,迁移无真实设备),仅 UPDATE status + 追加
         notification.acknowledged 事件(ack_by_device_id=None),返回供启动广播。
@@ -2578,13 +2754,12 @@ class Storage:
                 (NotificationStatus.active.value,),
             ).fetchall()
             for row in rows:
-                title_lower = (row["title"] or "").lower()
-                if "needs confirmation" in title_lower:
-                    continue
                 try:
                     metadata = json.loads(row["metadata"]) if row["metadata"] else {}
                 except (TypeError, ValueError):
                     metadata = {}
+                if not isinstance(metadata, dict) or is_interactive_confirmation_notification(row["title"], metadata):
+                    continue
                 event_name = str(
                     metadata.get("hook_event_name") or metadata.get("hook_event_type") or ""
                 ).lower()
@@ -2596,7 +2771,7 @@ class Storage:
                     event_name=event_name,
                     notification_type=str(metadata.get("notification_type") or "").lower(),
                     hook_status=str(metadata.get("hook_status") or "").lower(),
-                    title=title_lower,
+                    title=(row["title"] or "").lower(),
                     body_generated=str(metadata.get("body_generated") or "").lower() == "true",
                     cwd=str(metadata.get("cwd") or ""),
                     transcript_path=str(metadata.get("transcript_path") or metadata.get("transcriptPath") or ""),

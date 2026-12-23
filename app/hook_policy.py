@@ -10,6 +10,7 @@ PostToolUse(用于 resolve 权限请求的传输信号)、idle、paused、无内
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 # 匹配小写文本(调用方负责 lower)。
@@ -22,6 +23,53 @@ _FAILURE_HOOK_RE = re.compile(r"\bstopfailure\b|\bfailure\b|\bfailed\b|\berror\b
 _APPROVAL_HOOK_RE = re.compile(
     r"\bapproval_requested\b|permission|approval|confirm|auth|elicitation|input|needs confirmation"
 )
+INTERACTIVE_TOOL_EVENTS = frozenset({"permissionrequest", "pretooluse"})
+
+
+def strict_hook_id(value: Any) -> str | None:
+    """Replay identities must be explicit, non-blank strings."""
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
+def effective_hook_event_name(
+    hook_event_name: str | None = None, metadata: Any = None, extra: Any = None,
+) -> str:
+    if isinstance(hook_event_name, str) and hook_event_name.strip():
+        return hook_event_name.strip()
+    for fields in (metadata, extra):
+        if isinstance(fields, dict):
+            for key in ("hook_event_name", "hookEventName"):
+                value = fields.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    return ""
+
+
+def parse_hook_occurred_at(value: Any) -> datetime | None:
+    """Normalize client time without falling back to the server clock."""
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.strip())
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def is_interactive_confirmation_notification(
+    title: str | None, metadata: Any = None, *, hook_event_name: str | None = None,
+) -> bool:
+    """Keep legacy confirmation titles, but require a tool hook for input and approval titles."""
+    title_lower = (title or "").lower()
+    if "needs confirmation" in title_lower:
+        return True
+    if "needs input" not in title_lower and "needs approval" not in title_lower:
+        return False
+    return effective_hook_event_name(hook_event_name, metadata).lower() in INTERACTIVE_TOOL_EVENTS
 
 
 def _nonempty_list(value: object) -> bool:
